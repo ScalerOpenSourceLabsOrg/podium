@@ -80,7 +80,7 @@ export default async function PublicGalleryPage({
             className="min-w-[200px] flex-1 rounded-md border px-3 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-800"
           />
           <label htmlFor="gallery-track" className="sr-only">
-            Fitler by track
+            Filter by track
           </label>
           <select
             name="trackId"
