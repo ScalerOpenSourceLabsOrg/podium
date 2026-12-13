@@ -1,4 +1,4 @@
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Prisma } from "@prisma/client";
 import {
   CRITERIA,
   DOMAIN,
@@ -14,12 +14,8 @@ import {
 
 const prisma = new PrismaClient();
 
-async function main() {
+async function seedDemoEvent(prisma: Prisma.TransactionClient) {
   await prisma.event.deleteMany({ where: { slug: SLUG } });
-  // Users are global, so the event cascade does not reach them.
-  await prisma.user.deleteMany({
-    where: { email: { endsWith: `@${DOMAIN}` } },
-  });
 
   const event = await prisma.event.create({
     data: {
@@ -53,10 +49,13 @@ async function main() {
     ),
   );
 
-  const organizer = await prisma.user.create({
-    data: {
+  const organizerEmail = `organizer@${DOMAIN}`;
+  const organizer = await prisma.user.upsert({
+    where: { email: organizerEmail },
+    update: {},
+    create: {
       name: "Ada Organizer",
-      email: `organizer@${DOMAIN}`,
+      email: organizerEmail,
       githubHandle: "ada",
     },
   });
@@ -66,8 +65,11 @@ async function main() {
 
   const judges: { id: string; email: string }[] = [];
   for (let i = 1; i <= JUDGE_COUNT; i++) {
-    const judge = await prisma.user.create({
-      data: { name: `Judge ${i}`, email: `judge${i}@${DOMAIN}` },
+    const email = `judge${i}@${DOMAIN}`;
+    const judge = await prisma.user.upsert({
+      where: { email },
+      update: {},
+      create: { name: `Judge ${i}`, email },
     });
     await prisma.eventMembership.create({
       data: { eventId: event.id, userId: judge.id, role: "JUDGE" },
@@ -91,10 +93,13 @@ async function main() {
 
     for (let m = 0; m < teamSize(t); m++) {
       registrantNumber++;
-      const user = await prisma.user.create({
-        data: {
+      const email = `registrant${registrantNumber}@${DOMAIN}`;
+      const user = await prisma.user.upsert({
+        where: { email },
+        update: {},
+        create: {
           name: `Registrant ${registrantNumber}`,
-          email: `registrant${registrantNumber}@${DOMAIN}`,
+          email,
         },
       });
       await prisma.registration.create({
@@ -174,6 +179,12 @@ async function main() {
       }
     }
   }
+  return { event, registrantNumber, submissions, assignmentIndex, organizer, judges, leaders };
+}
+
+async function main() {
+  const { event, registrantNumber, submissions, assignmentIndex, organizer, judges, leaders } =
+    await prisma.$transaction(seedDemoEvent, { timeout: 30_000 });
   console.log(`\nSeeded "${event.name}" (/e/${SLUG})`);
   console.log(
     `${registrantNumber} registrants, ${TEAM_COUNT} teams, ` +
@@ -191,7 +202,7 @@ async function main() {
 main()
   .catch((error) => {
     console.error(error);
-    process.exit(1);
+    process.exitCode = 1;
   })
   .finally(async () => {
     await prisma.$disconnect();

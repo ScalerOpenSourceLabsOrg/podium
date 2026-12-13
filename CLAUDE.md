@@ -36,9 +36,9 @@ Tailwind, shadcn/ui, Zod, Auth.js, Resend, Vitest.
 
 - `npm run panel`: Cross-platform Node.js supervisor (`scripts/admin-panel.mjs`).
   Runs on Linux and Windows without external dependencies. Auto-boots the Docker
-  Postgres container (`podium-db-1`), auto-pushes/seeds if database is empty,
+  Postgres container (`podium-db-1`), checks event data at startup, applies the schema and seeds on confirmation,
   prints random credentials (`admin_xxxxxxx` + 16-char password) to the console,
-  and provides a web dashboard on port 3001 to manage Next.js on port 3000.
+  and serves a loopback dashboard starting at port 3001 to manage Next.js on port 3000.
 - `npm run dev`: Next.js development server with Turbopack (`next dev --turbo`).
 - `npm test`: Runs Vitest test suites.
 - `npm run lint` & `npm run typecheck`: ESLint checks and TypeScript verification.

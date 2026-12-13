@@ -2,6 +2,7 @@ import { getEventBySlug } from "@/lib/queries/events";
 import { getModerationSubmissions } from "@/lib/queries/submissions";
 import { CsvExportButton } from "@/components/shared/CsvExportButton";
 import { updateModerationAction } from "../actions";
+import { deleteSubmissionAction } from "./actions";
 
 type Params = { params: Promise<{ slug: string }> };
 
@@ -137,6 +138,22 @@ export default async function AdminSubmissionsPage({ params }: Params) {
                   </button>
                 </div>
               </form>
+              <details className="text-sm">
+                <summary className="w-fit cursor-pointer text-red-700 dark:text-red-400">
+                  Delete submission
+                </summary>
+                <form action={deleteSubmissionAction.bind(null, slug)} className="mt-3 space-y-2">
+                  <input type="hidden" name="submissionId" value={sub.id} />
+                  <p>This deletes the submission, its assignments, and its scores, and clears any linked award winner.</p>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" name="confirm" value="delete" required />
+                    I confirm permanent deletion of {sub.title}.
+                  </label>
+                  <button className="rounded bg-red-700 px-3 py-1.5 text-white" type="submit">
+                    Permanently delete submission
+                  </button>
+                </form>
+              </details>
             </div>
           ))
         )}

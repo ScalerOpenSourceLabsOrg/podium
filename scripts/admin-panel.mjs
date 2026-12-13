@@ -5,15 +5,19 @@
  * Zero external npm dependencies (pure Node.js standard library).
  */
 
-import http from "node:http";
 import net from "node:net";
 import crypto from "node:crypto";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, exec } from "node:child_process";
+import { spawn, exec, execFile } from "node:child_process";
+import { once } from "node:events";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
+import { removeEventRegistration, removeEventRole } from "../lib/queries/event-removals.mjs";
+import { SLUG as DEMO_EVENT_SLUG } from "../prisma/demo-event.mjs";
+import { getPanelListener, listenOnPanelPort } from "./panel-listener.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,37 +82,10 @@ async function addUserRole(email, role, slug, name) {
 }
 
 async function removeUserRole(userId, role, slug) {
-  const p = getPrisma();
-  const event = await p.event.findUnique({ where: { slug } });
-  if (!event) throw new Error(`Event '${slug}' not found.`);
-
-  if (role === "ORGANIZER") {
-    const count = await p.eventMembership.count({
-      where: { eventId: event.id, role: "ORGANIZER" },
-    });
-    if (count <= 1) {
-      throw new Error("Cannot remove the last organizer from the event.");
-    }
-  }
-
-  if (role === "ORGANIZER" || role === "JUDGE") {
-    await p.eventMembership.deleteMany({
-      where: { eventId: event.id, userId, role },
-    });
-  } else if (role === "REGISTRANT") {
-    const teamMember = await p.teamMember.findFirst({
-      where: { userId, team: { eventId: event.id } },
-    });
-    if (teamMember) {
-      await p.teamMember.delete({ where: { id: teamMember.id } });
-      const remaining = await p.teamMember.count({ where: { teamId: teamMember.teamId } });
-      if (remaining === 0) {
-        await p.team.delete({ where: { id: teamMember.teamId } });
-      }
-    }
-    await p.registration.deleteMany({
-      where: { eventId: event.id, userId },
-    });
+  if (role === "REGISTRANT") {
+    await removeEventRegistration(getPrisma(), slug, userId);
+  } else {
+    await removeEventRole(getPrisma(), slug, userId, role);
   }
   return { ok: true, message: `Removed ${role} role from user on ${slug}` };
 }
@@ -169,118 +146,135 @@ function appendSystemLog(msg) {
   broadcastLog(`[SYSTEM] ${msg}`);
 }
 
-function startNextServer() {
-  if (appState === "RUNNING" || appState === "STARTING") {
+const APP_PORT = 3000;
+const APP_PORT_CONFLICT = `Port ${APP_PORT} is already in use by a process outside this panel.`;
+const runFile = promisify(execFile);
+let processAction = Promise.resolve();
+let shuttingDown = false;
+
+async function runProcessAction(operation) {
+  const previous = processAction;
+  let finish;
+  processAction = new Promise((resolve) => { finish = resolve; });
+  try {
+    await previous;
+    return await operation();
+  } finally {
+    finish();
+  }
+}
+
+async function checkAppPortAvailable() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", (error) => {
+      if (error.code === "EADDRINUSE") resolve(false);
+      else reject(error);
+    });
+    probe.listen(APP_PORT, () => probe.close(() => resolve(true)));
+  });
+}
+
+async function startNextServer() {
+  if (shuttingDown) return { ok: false, message: "The panel is shutting down." };
+  if (nextProcess) {
     return { ok: false, message: "Next.js server is already active (" + appState + ")." };
   }
+
+  try {
+    if (!(await checkAppPortAvailable())) {
+      appendSystemLog(APP_PORT_CONFLICT);
+      return { ok: false, message: APP_PORT_CONFLICT };
+    }
+  } catch (error) {
+    return { ok: false, message: `Could not check port ${APP_PORT}: ${error.message}` };
+  }
+  if (shuttingDown) return { ok: false, message: "The panel is shutting down." };
 
   appState = "STARTING";
   appendSystemLog("Initiating Next.js application server (turbopack mode)...");
 
-  const isWin = process.platform === "win32";
-  const cmd = isWin ? "npm.cmd" : "npm";
-  const args = ["run", "dev"];
-
-  nextProcess = spawn(cmd, args, {
+  const nextCli = path.join(ROOT_DIR, "node_modules", "next", "dist", "bin", "next");
+  const child = spawn(process.execPath, [nextCli, "dev", "--turbo", "--port", String(APP_PORT)], {
     cwd: ROOT_DIR,
-    env: { ...process.env, PORT: "3000" },
+    env: process.env,
     stdio: ["ignore", "pipe", "pipe"],
-    detached: !isWin,
-    shell: isWin,
+    detached: process.platform !== "win32",
   });
-
+  nextProcess = child;
   appStartTime = Date.now();
 
-  nextProcess.stdout.on("data", (chunk) => {
-    const text = chunk.toString();
-    process.stdout.write(text); // Terminal backup
-    for (const line of text.split(/\r?\n/)) {
-      if (line.trim()) {
-        broadcastLog(line);
-        if (line.includes("Ready in") || line.includes("Local:") || line.includes("http://localhost:3000")) {
-          appState = "RUNNING";
-        }
+  child.stdout.on("data", (chunk) => {
+    const output = chunk.toString();
+    process.stdout.write(output);
+    for (const line of output.split(/\r?\n/)) {
+      if (line.trim()) broadcastLog(line);
+      if (appState === "STARTING" && nextProcess === child && line.includes("Ready in")) {
+        appState = "RUNNING";
       }
     }
   });
 
-  nextProcess.stderr.on("data", (chunk) => {
-    const text = chunk.toString();
-    process.stderr.write(text); // Terminal backup
-    for (const line of text.split(/\r?\n/)) {
+  child.stderr.on("data", (chunk) => {
+    const output = chunk.toString();
+    process.stderr.write(output);
+    for (const line of output.split(/\r?\n/)) {
       if (line.trim()) broadcastLog(`[STDERR] ${line}`);
     }
   });
 
-  nextProcess.on("exit", (code, signal) => {
+  child.on("exit", (code, signal) => {
     appendSystemLog(`Next.js process terminated (code: ${code}, signal: ${signal})`);
-    appState = "STOPPED";
-    nextProcess = null;
-    appStartTime = null;
-  });
-
-  nextProcess.on("error", (err) => {
-    appendSystemLog(`[ERROR] Next.js process failed to spawn: ${err.message}`);
-    appState = "STOPPED";
-    nextProcess = null;
-    appStartTime = null;
-  });
-
-  // Fallback state update after initial boot window
-  setTimeout(() => {
-    if (appState === "STARTING" && nextProcess) {
-      appState = "RUNNING";
+    if (nextProcess === child) {
+      nextProcess = null;
+      appState = "STOPPED";
+      appStartTime = null;
     }
-  }, 4000);
+  });
 
-  return { ok: true, message: "Next.js server launch initiated." };
+  try {
+    await once(child, "spawn");
+    return { ok: true, message: "Next.js server launch initiated." };
+  } catch (error) {
+    appendSystemLog(`[ERROR] Next.js process failed to spawn: ${error.message}`);
+    nextProcess = null;
+    appState = "STOPPED";
+    appStartTime = null;
+    return { ok: false, message: "Next.js could not start: " + error.message };
+  }
 }
 
-function stopNextServer() {
-  if (!nextProcess && appState === "STOPPED") {
-    if (process.platform === "win32") {
-      exec(`powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 3000 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"`);
-    }
-    return { ok: true, message: "Next.js server is already stopped." };
-  }
+async function stopNextServer() {
+  const child = nextProcess;
+  if (!child?.pid) return { ok: true, message: "Next.js server is already stopped." };
 
+  const previousState = appState;
+  appState = "STOPPING";
   appendSystemLog("Stopping Next.js application server...");
-  const pid = nextProcess?.pid;
-
-  if (process.platform === "win32") {
-    if (pid) {
-      exec(`taskkill /pid ${pid} /T /F`, (err) => {
-        if (err) appendSystemLog(`Warning during taskkill: ${err.message}`);
-      });
+  try {
+    if (process.platform === "win32") {
+      await runFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { timeout: 8000 });
+    } else {
+      process.kill(-child.pid, "SIGTERM");
     }
-    exec(`powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 3000 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"`);
-  } else {
-    try {
-      if (pid) process.kill(-pid, "SIGTERM");
-    } catch {
-      try {
-        nextProcess?.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
+    if (nextProcess === child) {
+      await once(child, "exit", { signal: AbortSignal.timeout(8000) });
+    }
+  } catch (error) {
+    if (nextProcess === child) {
+      appState = previousState;
+      appendSystemLog(`Could not stop the supervised Next.js process: ${error.message}`);
+      return { ok: false, message: "Could not stop the supervised Next.js process." };
     }
   }
-
-  appState = "STOPPED";
-  nextProcess = null;
-  appStartTime = null;
   return { ok: true, message: "Next.js server stopped." };
 }
 
-function restartNextServer() {
-  stopNextServer();
-  setTimeout(() => {
-    startNextServer();
-  }, 1200);
-  return { ok: true, message: "Restarting server..." };
+async function restartNextServer() {
+  const stopped = await stopNextServer();
+  return stopped.ok ? startNextServer() : stopped;
 }
 
-// ─── Autonomous Process Execution ───────────────────────────────────────────
 function getDockerExecutable() {
   if (process.platform === "win32") {
     if (process.env.LOCALAPPDATA) {
@@ -318,7 +312,7 @@ function runCommand(command, args = []) {
       cwd: ROOT_DIR,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
-      shell: isWin,
+      shell: isWin && command !== process.execPath,
     });
 
     let output = "";
@@ -345,7 +339,7 @@ function runCommand(command, args = []) {
     });
 
     proc.on("close", (code) => {
-      resolve({ code: code ?? 0, output });
+      resolve({ code: code ?? 1, output });
     });
 
     proc.on("error", (err) => {
@@ -355,39 +349,55 @@ function runCommand(command, args = []) {
   });
 }
 
-async function ensureDatabaseAndData() {
-  appendSystemLog("[AUTONOMOUS] Checking PostgreSQL database connectivity (port 5432)...");
+async function ensureDatabase() {
+  appendSystemLog("Checking PostgreSQL connectivity on port 5432...");
   let dbOnline = await checkTcpPort("127.0.0.1", 5432, 1000);
 
   if (!dbOnline) {
-    appendSystemLog("[AUTONOMOUS] PostgreSQL port 5432 is down. Auto-starting Docker container ('docker compose up -d db')...");
-    await runCommand("docker", ["compose", "up", "-d", "db"]);
-
-    // Poll for up to 20 seconds
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 1000));
+    const started = await runCommand("docker", ["compose", "up", "-d", "db"]);
+    if (started.code !== 0) {
+      appendSystemLog("Could not start the database container.");
+      return;
+    }
+    for (let attempt = 0; attempt < 20 && !dbOnline; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
       dbOnline = await checkTcpPort("127.0.0.1", 5432, 1000);
-      if (dbOnline) break;
     }
   }
 
-  if (dbOnline) {
-    appendSystemLog("[AUTONOMOUS] PostgreSQL is online and accepting connections.");
+  if (!dbOnline) {
+    appendSystemLog("PostgreSQL did not become reachable on port 5432.");
+    return;
+  }
 
-    // Check if database needs seeding or schema push
-    const checkRes = await runCommand("node", ["scripts/check-seed.mjs"]);
-    if (checkRes.code !== 0) {
-      appendSystemLog("[AUTONOMOUS] Synchronizing database schema with Prisma ('prisma db push')...");
-      await runCommand("npx", ["prisma", "db", "push", "--skip-generate"]);
+  const check = await runCommand(process.execPath, ["scripts/check-seed.mjs"]);
+  switch (check.code) {
+    case 0:
+      appendSystemLog("Database verified: events found.");
+      break;
+    case 2:
+      appendSystemLog("Database verified: no events found. Use the panel to seed demo data if needed.");
+      break;
+    default:
+      appendSystemLog("Database verification failed. Check the connection and schema before running setup.");
+  }
+}
 
-      appendSystemLog("[AUTONOMOUS] Database has no event data. Automatically seeding initial dataset ('npm run seed')...");
-      await runCommand("npm", ["run", "seed"]);
-      appendSystemLog("[AUTONOMOUS] Automatic database setup and seeding complete!");
-    } else {
-      appendSystemLog("[AUTONOMOUS] Database verified: active events found. Ready for connections.");
-    }
-  } else {
-    appendSystemLog("[WARNING] Could not connect to PostgreSQL on 127.0.0.1:5432. Please ensure Docker is running.");
+let demoSetupRunning = false;
+
+async function setupDemoDatabase() {
+  if (demoSetupRunning) return { ok: false, message: "Demo database setup is already running." };
+  demoSetupRunning = true;
+  try {
+    appendSystemLog(`Applying schema for the confirmed demo seed (${DEMO_EVENT_SLUG})...`);
+    const schema = await runCommand("npx", ["--no-install", "prisma", "db", "push", "--skip-generate"]);
+    if (schema.code !== 0) return { ok: false, message: "Schema setup failed. See the panel logs." };
+
+    const seed = await runCommand("npm", ["run", "seed"]);
+    if (seed.code !== 0) return { ok: false, message: "Demo seeding failed. See the panel logs." };
+    return { ok: true, message: `Demo event ${DEMO_EVENT_SLUG} seeded successfully.` };
+  } finally {
+    demoSetupRunning = false;
   }
 }
 
@@ -551,6 +561,9 @@ async function collectDiagnostics() {
   }
   if (appState === "STOPPED" && !appPortOpen) {
     errors.push({ code: "ERR_APP_401", level: "info", msg: "Next.js application server is stopped." });
+  }
+  if (appState === "STOPPED" && appPortOpen) {
+    errors.push({ code: "ERR_APP_PORT", level: "warning", msg: APP_PORT_CONFLICT });
   }
   if (containerStats.cpuNum > 85) {
     errors.push({ code: "ERR_CONTAINER_CPU_505", level: "warning", msg: `High Container CPU usage (${containerStats.cpuPerc}).` });
@@ -829,7 +842,8 @@ function renderDashboardPage(panelPort) {
           </div>
           <div class="btn-group" style="margin-top: 10px;">
             <button class="btn btn-start" id="btnDbStart" onclick="dbAction('start', this)">START DB</button>
-            <button class="btn btn-restart" id="btnDbSeed" onclick="dbAction('seed', this)">SEED DEMO DATA</button>
+            <button class="btn btn-restart" id="btnDbSeed" onclick="dbAction('seed', this)">SET UP DEMO DATA</button>
+            <p>Applies the database schema and replaces the <code>${DEMO_EVENT_SLUG}</code> event, including its registrations, submissions, and judging records.</p>
           </div>
         </div>
 
@@ -1180,6 +1194,9 @@ function renderDashboardPage(panelPort) {
     }
 
     async function dbAction(action, btn) {
+      if (action === 'seed' && !window.confirm(
+        'Apply the database schema and replace the ${DEMO_EVENT_SLUG} demo event and its data?'
+      )) return;
       const targetBtn = btn || (typeof event !== 'undefined' ? event.target : null);
       const oldText = targetBtn ? targetBtn.innerText : '';
       if (targetBtn) {
@@ -1187,7 +1204,12 @@ function renderDashboardPage(panelPort) {
         targetBtn.innerText = 'WORKING...';
       }
       try {
-        const res = await fetch('/api/db/' + action, { method: 'POST' });
+        const options = { method: 'POST' };
+        if (action === 'seed') {
+          options.headers = { 'Content-Type': 'application/json' };
+          options.body = JSON.stringify({ replaceEvent: '${DEMO_EVENT_SLUG}' });
+        }
+        const res = await fetch('/api/db/' + action, options);
         const data = await res.json();
         if (targetBtn) {
           targetBtn.disabled = false;
@@ -1366,49 +1388,28 @@ function renderDashboardPage(panelPort) {
 </html>`;
 }
 
-// ─── Dynamic Port Allocation ────────────────────────────────────────────────
-function findAvailablePort(startPort, maxAttempts = 20) {
-  return new Promise((resolve, reject) => {
-    let currentPort = startPort;
-    let attempts = 0;
-
-    function tryNext() {
-      if (attempts >= maxAttempts) {
-        return reject(new Error(`Unable to find an available port starting from ${startPort}`));
-      }
-
-      const server = net.createServer();
-      server.unref();
-
-      server.on("error", (err) => {
-        if (err.code === "EADDRINUSE" || err.code === "EACCES") {
-          attempts++;
-          currentPort++;
-          tryNext();
-        } else {
-          reject(err);
-        }
-      });
-
-      server.listen(currentPort, "0.0.0.0", () => {
-        server.close(() => {
-          resolve(currentPort);
-        });
-      });
-    }
-
-    tryNext();
-  });
-}
-
-// ─── Supervisor HTTP Server ─────────────────────────────────────────────────
 async function bootstrap() {
-  const panelPort = await findAvailablePort(3001);
-
-  const server = http.createServer(async (req, res) => {
+  const listener = getPanelListener();
+  const secureCookie = listener.secure ? "; Secure" : "";
+  const server = listener.createServer(async (req, res) => {
+    if (!listener.allowsHost(req.headers.host, panelPort)) {
+      res.writeHead(400).end("Invalid panel host");
+      return;
+    }
+    const protocol = listener.secure ? "https" : "http";
+    if (req.method === "POST" && req.headers.origin &&
+        req.headers.origin !== `${protocol}://${req.headers.host}`) {
+      res.writeHead(403).end("Invalid panel origin");
+      return;
+    }
     const ip = req.socket.remoteAddress || "127.0.0.1";
-    const url = new URL(req.url, `http://localhost:${panelPort}`);
-    const pathname = url.pathname;
+    let pathname;
+    try {
+      pathname = new URL(req.url, listener.url(panelPort)).pathname;
+    } catch {
+      res.writeHead(400).end("Invalid request URL");
+      return;
+    }
 
     // Static / Unauthenticated routes
     if (pathname === "/login" && req.method === "GET") {
@@ -1441,7 +1442,7 @@ async function bootstrap() {
         activeSessions.add(sessionToken);
 
         res.writeHead(302, {
-          "Set-Cookie": `podium_panel_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`,
+          "Set-Cookie": `podium_panel_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/${secureCookie}`,
           Location: "/",
         });
         res.end();
@@ -1464,7 +1465,7 @@ async function bootstrap() {
         activeSessions.delete(cookies.podium_panel_session);
       }
       res.writeHead(302, {
-        "Set-Cookie": `podium_panel_session=; HttpOnly; Max-Age=0; Path=/`,
+        "Set-Cookie": `podium_panel_session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/${secureCookie}`,
         Location: "/login",
       });
       res.end();
@@ -1514,21 +1515,21 @@ async function bootstrap() {
 
     // Process Actions API
     if (pathname === "/api/server/start" && req.method === "POST") {
-      const result = startNextServer();
+      const result = await runProcessAction(startNextServer);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
       return;
     }
 
     if (pathname === "/api/server/stop" && req.method === "POST") {
-      const result = stopNextServer();
+      const result = await runProcessAction(stopNextServer);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
       return;
     }
 
     if (pathname === "/api/server/restart" && req.method === "POST") {
-      const result = restartNextServer();
+      const result = await runProcessAction(restartNextServer);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
       return;
@@ -1544,10 +1545,9 @@ async function bootstrap() {
         return;
       }
       const startRes = await runCommand("docker", ["compose", "up", "-d", "db"]);
-      for (let i = 0; i < 12; i++) {
-        await new Promise((r) => setTimeout(r, 1000));
+      for (let attempt = 0; startRes.code === 0 && attempt < 12 && !dbOnline; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         dbOnline = await checkTcpPort("127.0.0.1", 5432, 1000);
-        if (dbOnline) break;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -1562,15 +1562,20 @@ async function bootstrap() {
     }
 
     if (pathname === "/api/db/seed" && req.method === "POST") {
-      appendSystemLog("Received request to re-seed database...");
-      const resSeed = await runCommand("npm", ["run", "seed"]);
+      let confirmation;
+      try {
+        confirmation = JSON.parse(await parseBody(req));
+      } catch {
+        // Invalid bodies cannot authorize setup.
+      }
+      if (confirmation?.replaceEvent !== DEMO_EVENT_SLUG) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, message: `Confirm replacement of ${DEMO_EVENT_SLUG} to continue.` }));
+        return;
+      }
+      const result = await setupDemoDatabase();
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: resSeed.code === 0,
-          message: resSeed.code === 0 ? "Database seeded successfully!" : "Seeding failed: " + resSeed.output,
-        })
-      );
+      res.end(JSON.stringify(result));
       return;
     }
 
@@ -1629,12 +1634,13 @@ async function bootstrap() {
     res.end("Not Found");
   });
 
-  server.listen(panelPort, "0.0.0.0", async () => {
-    const banner = `
+  const panelPort = await listenOnPanelPort(server, listener.host);
+  const panelUrl = listener.url(panelPort);
+  const banner = `
 ================================================================================
   PODIUM // LINUX & WINDOWS ADMIN OPERATIONS PANEL
 ================================================================================
-  Web Panel URL:  http://localhost:${panelPort}
+  Web Panel URL:  ${panelUrl}
   Admin Username: ${ADMIN_USER}
   Admin Password: ${ADMIN_PASS}
 --------------------------------------------------------------------------------
@@ -1642,28 +1648,22 @@ async function bootstrap() {
   Open the URL in your browser to start, stop, or monitor the Next.js server.
 ================================================================================
 `;
-    console.log(banner);
-    appendSystemLog(`Supervisor initialized. Admin Web Panel listening on http://localhost:${panelPort}`);
-
-    // Autonomous Database & Seed Initialization
-    await ensureDatabaseAndData();
-
-    // Auto-boot Next.js app server initially
-    startNextServer();
-  });
+  console.log(banner);
+  appendSystemLog(`Supervisor initialized. Admin Web Panel listening on ${panelUrl}`);
+  await ensureDatabase();
+  await runProcessAction(startNextServer);
 }
 
-process.on("SIGINT", () => {
-  appendSystemLog("Supervisor received SIGINT. Shutting down child processes...");
-  stopNextServer();
-  process.exit(0);
-});
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  appendSystemLog(`Supervisor received ${signal}. Shutting down child processes...`);
+  const stopped = await runProcessAction(stopNextServer);
+  process.exit(stopped.ok ? 0 : 1);
+}
 
-process.on("SIGTERM", () => {
-  appendSystemLog("Supervisor received SIGTERM. Shutting down child processes...");
-  stopNextServer();
-  process.exit(0);
-});
+process.on("SIGINT", () => { void shutdown("SIGINT"); });
+process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
 
 bootstrap().catch((err) => {
   console.error("[CRITICAL] Failed to initialize supervisor:", err);

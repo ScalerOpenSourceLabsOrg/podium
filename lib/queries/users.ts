@@ -1,5 +1,8 @@
 import { prisma } from "@/lib/db";
-import { leaveTeam } from "@/lib/queries/teams";
+import {
+  removeEventRole as revokeRole,
+  removeEventRegistration as unregister,
+} from "./event-removals.mjs";
 
 // Users are global — one person can register for one event and judge another.
 // Their relationship to an event lives in EventMembership and Registration.
@@ -144,49 +147,9 @@ export async function removeEventRole(
   userId: string,
   role: "ORGANIZER" | "JUDGE"
 ) {
-  const event = await prisma.event.findUnique({
-    where: { slug },
-    select: { id: true },
-  });
-  if (!event) throw new Error("Event not found.");
-
-  // If removing an organizer, ensure at least one organizer remains to avoid lockout
-  if (role === "ORGANIZER") {
-    const organizerCount = await prisma.eventMembership.count({
-      where: { eventId: event.id, role: "ORGANIZER" },
-    });
-    if (organizerCount <= 1) {
-      throw new Error("Cannot remove the last organizer from the event.");
-    }
-  }
-
-  return prisma.eventMembership.deleteMany({
-    where: {
-      eventId: event.id,
-      userId,
-      role,
-    },
-  });
+  return revokeRole(prisma, slug, userId, role);
 }
 
 export async function removeEventRegistration(slug: string, userId: string) {
-  const event = await prisma.event.findUnique({
-    where: { slug },
-    select: { id: true },
-  });
-  if (!event) throw new Error("Event not found.");
-
-  const teamMember = await prisma.teamMember.findFirst({
-    where: { userId, team: { eventId: event.id } },
-  });
-  if (teamMember) {
-    await leaveTeam(event.id, userId);
-  }
-
-  return prisma.registration.deleteMany({
-    where: {
-      eventId: event.id,
-      userId,
-    },
-  });
+  return unregister(prisma, slug, userId);
 }

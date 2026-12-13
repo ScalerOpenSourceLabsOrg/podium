@@ -26,7 +26,7 @@ export function convertToCsv<T extends Record<string, any>>(
 
         // CWE-1236: Prevent CSV / Formula Injection
         // If a cell begins with '=', '+', '-', '@', '\t', or '\r', prefix with single-quote
-        if (/^[=+\-@\t\r]/.test(str)) {
+        if (typeof val === "string" && /^[=+\-@\t\r]/.test(str)) {
           str = `'${str}`;
         }
 

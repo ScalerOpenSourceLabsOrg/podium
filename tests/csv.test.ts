@@ -36,6 +36,12 @@ describe("CSV Sanitization and Formula Injection Protection (CWE-1236)", () => {
     expect(csv).toContain('"95"');
   });
 
+  it("preserves negative normalized scores and neutralizes leading minus in text", () => {
+    const csv = convertToCsv([{ title: "-2+5", normalizedScore: -0.5 }]);
+    expect(csv).toBe(`"title","normalizedScore"
+"'-2+5","-0.5"`);
+  });
+
   it("escapes internal quotes properly", () => {
     const quotedRows = [
       {

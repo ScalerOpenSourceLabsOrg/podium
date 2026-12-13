@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { randomBytes } from "crypto";
+import { detachTeamMember } from "./event-removals.mjs";
 
 function generateInviteCode(): string {
   return randomBytes(4).toString("hex").toUpperCase();
@@ -53,35 +54,42 @@ export async function createTeam(
   isOpen = true,
   lookingFor: string[] = [],
 ) {
-  const event = await prisma.event.findUnique({
-    where: { id: eventId },
-    select: { registrationOpensAt: true, registrationClosesAt: true },
-  });
-  if (!event) throw new Error("Event not found");
-  verifyRegistrationWindow(event.registrationOpensAt, event.registrationClosesAt);
+  return prisma.$transaction(async (tx) => {
+    // Serialize implicit registrations with organizer removals for this event.
+    const [event] = await tx.$queryRaw<
+      { registrationOpensAt: Date | null; registrationClosesAt: Date | null }[]
+    >`
+      SELECT "registrationOpensAt", "registrationClosesAt" FROM "Event"
+      WHERE "id" = ${eventId} FOR NO KEY UPDATE
+    `;
+    if (!event) throw new Error("Event not found");
+    verifyRegistrationWindow(event.registrationOpensAt, event.registrationClosesAt);
 
-  const existingTeam = await getTeamForUser(eventId, userId);
-  if (existingTeam) throw new Error("User is already in a team for this event");
+    const existingTeam = await tx.teamMember.findFirst({
+      where: { userId, team: { eventId } },
+    });
+    if (existingTeam) throw new Error("User is already in a team for this event");
 
-  await prisma.registration.upsert({
-    where: { eventId_userId: { eventId, userId } },
-    update: {},
-    create: { eventId, userId },
-  });
+    await tx.registration.upsert({
+      where: { eventId_userId: { eventId, userId } },
+      update: {},
+      create: { eventId, userId },
+    });
 
-  return prisma.team.create({
-    data: {
-      eventId,
-      name,
-      inviteCode: generateInviteCode(),
-      isOpen,
-      lookingFor,
-      members: { create: { userId, role: "LEADER" } },
-    },
-    include: {
-      members: { include: { user: true } },
-    },
-  });
+    return tx.team.create({
+      data: {
+        eventId,
+        name,
+        inviteCode: generateInviteCode(),
+        isOpen,
+        lookingFor,
+        members: { create: { userId, role: "LEADER" } },
+      },
+      include: {
+        members: { include: { user: true } },
+      },
+    });
+  }, { isolationLevel: "ReadCommitted" });
 }
 
 export async function joinTeamByInviteCode(
@@ -89,59 +97,50 @@ export async function joinTeamByInviteCode(
   userId: string,
   inviteCode: string,
 ) {
-  const existingTeam = await getTeamForUser(eventId, userId);
-  if (existingTeam) throw new Error("User is already in a team for this event");
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Event" WHERE "id" = ${eventId} FOR NO KEY UPDATE`;
 
-  const team = await prisma.team.findFirst({
-    where: { eventId, inviteCode },
-    include: {
-      members: true,
-      event: { select: { maxTeamSize: true, registrationOpensAt: true, registrationClosesAt: true } },
-    },
-  });
+    const existingTeam = await tx.teamMember.findFirst({
+      where: { userId, team: { eventId } },
+    });
+    if (existingTeam) throw new Error("User is already in a team for this event");
 
-  if (!team) throw new Error("Invalid invite code");
-  verifyRegistrationWindow(team.event.registrationOpensAt, team.event.registrationClosesAt);
+    const [lockedTeam] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "Team"
+      WHERE "eventId" = ${eventId} AND "inviteCode" = ${inviteCode}
+      FOR UPDATE
+    `;
+    if (!lockedTeam) throw new Error("Invalid invite code");
 
-  if (team.members.length >= team.event.maxTeamSize) {
-    throw new Error("Team has reached maximum team size");
-  }
+    const team = await tx.team.findUniqueOrThrow({
+      where: { id: lockedTeam.id, eventId },
+      include: {
+        members: true,
+        event: { select: { maxTeamSize: true, registrationOpensAt: true, registrationClosesAt: true } },
+      },
+    });
+    if (team.members.length === 0) throw new Error("This team no longer accepts members");
+    verifyRegistrationWindow(team.event.registrationOpensAt, team.event.registrationClosesAt);
+    if (team.members.length >= team.event.maxTeamSize) {
+      throw new Error("Team has reached maximum team size");
+    }
 
-  await prisma.registration.upsert({
-    where: { eventId_userId: { eventId, userId } },
-    update: {},
-    create: { eventId, userId },
-  });
-
-  return prisma.teamMember.create({
-    data: { teamId: team.id, userId, role: "MEMBER" },
-  });
+    await tx.registration.upsert({
+      where: { eventId_userId: { eventId, userId } },
+      update: {},
+      create: { eventId, userId },
+    });
+    return tx.teamMember.create({
+      data: { teamId: team.id, userId, role: "MEMBER" },
+    });
+  }, { isolationLevel: "ReadCommitted" });
 }
 
 export async function leaveTeam(eventId: string, userId: string) {
-  const teamMember = await prisma.teamMember.findFirst({
-    where: { userId, team: { eventId } },
-    include: { team: { include: { members: true } } },
-  });
-
-  if (!teamMember) throw new Error("Not a member of any team");
-
-  await prisma.teamMember.delete({ where: { id: teamMember.id } });
-
-  if (teamMember.team.members.length <= 1) {
-    await prisma.team.delete({ where: { id: teamMember.team.id } });
-  } else if (teamMember.role === "LEADER") {
-    const nextLeader = await prisma.teamMember.findFirst({
-      where: { teamId: teamMember.team.id },
-      orderBy: { joinedAt: "asc" },
-    });
-    if (nextLeader) {
-      await prisma.teamMember.update({
-        where: { id: nextLeader.id },
-        data: { role: "LEADER" },
-      });
-    }
-  }
+  await prisma.$transaction(async (tx) => {
+    const removed = await detachTeamMember(tx, eventId, userId);
+    if (!removed) throw new Error("Not a member of any team");
+  }, { isolationLevel: "ReadCommitted" });
 }
 
 export async function updateTeamLookingFor(

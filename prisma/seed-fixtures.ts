@@ -1,10 +1,9 @@
 // The shape of the fake event. Kept apart from seed.ts so the numbers can be
 // changed without reading the creation logic.
 
-export const SLUG = "hackday-26";
+export { SLUG } from "./demo-event.mjs";
 
-// Every seeded user gets this domain so a re-run can delete exactly what it
-// made — Users are global and the Event cascade does not reach them.
+// Stable fixture addresses let reruns reuse users across events.
 export const DOMAIN = "podium.test";
 
 export const TRACKS = ["AI", "Climate"];

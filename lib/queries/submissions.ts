@@ -112,6 +112,27 @@ export async function updateSubmissionVisibility(
   });
 }
 
+export async function deleteSubmittedProject(eventId: string, submissionId: string) {
+  return prisma.$transaction(async (tx) => {
+    const [team] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT t."id" FROM "Team" t
+      JOIN "Submission" s ON s."teamId" = t."id"
+      WHERE t."eventId" = ${eventId} AND s."id" = ${submissionId}
+      FOR UPDATE OF t
+    `;
+    if (!team) throw new Error("Submission not found for this event.");
+
+    const removed = await tx.submission.deleteMany({
+      where: { id: submissionId, eventId, status: "SUBMITTED" },
+    });
+    if (removed.count === 0) throw new Error("Submission not found for this event.");
+
+    await tx.team.deleteMany({
+      where: { id: team.id, eventId, members: { none: {} }, submission: { is: null } },
+    });
+  }, { isolationLevel: "ReadCommitted" });
+}
+
 export async function getGallerySubmissions(
   slug: string,
   options?: {
