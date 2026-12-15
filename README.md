@@ -34,6 +34,21 @@ npm run dev
 Open http://localhost:3000. The seed output prints login details for a sample
 organizer, participant, and judge.
 
+### Operations panel
+
+Run `npm run panel` and open the address printed with the generated credentials.
+The panel listens on `127.0.0.1` by default, starting at port 3001.
+
+To opt in to remote access, set `PODIUM_PANEL_HOST` to the desired bind address
+and set `PODIUM_PANEL_TLS_CERT` and `PODIUM_PANEL_TLS_KEY` to the paths of your
+PEM certificate and private key. Open the panel using the HTTPS hostname on
+the certificate.
+
+Startup checks PostgreSQL connectivity and event data. Use **Set up demo data**
+to apply the schema and create or replace the `hackday-26` demo event. The panel
+asks for confirmation because replacement deletes that event's data, including
+its registrations, submissions, and judging records.
+
 ### Signing in locally
 
 Seeded accounts use `@podium.test` addresses, which have no mailbox, so neither
