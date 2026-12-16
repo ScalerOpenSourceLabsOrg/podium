@@ -96,3 +96,12 @@ label. We aim to respond to every PR within 48 hours.
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE).
+
+
+## ❤️ Contributors
+
+Thanks to everyone who has contributed to Podium!
+
+<a href="https://github.com/ScalerOpenSourceLabsOrg/podium/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ScalerOpenSourceLabsOrg/podium" />
+</a>
