@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
 import { getEventWithDetails } from "@/lib/queries/events";
 import { auth } from "@/lib/auth";
 
@@ -7,11 +8,12 @@ type Params = { params: Promise<{ slug: string }> };
 export default async function PublicEventPage({ params }: Params) {
   const { slug } = await params;
   const event = await getEventWithDetails(slug);
-  const session = await auth();
 
   if (!event) {
-    return <main className="max-w-xl mx-auto p-12 text-center">Event not found.</main>;
+    notFound();
   }
+
+  const session = await auth();
 
   return (
     <main className="min-h-screen bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100">
