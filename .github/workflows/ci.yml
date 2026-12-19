@@ -7,28 +7,20 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: podium
-          POSTGRES_PASSWORD: podium
-          POSTGRES_DB: podium_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    runs-on: ubuntu-24.04
 
     env:
       DATABASE_URL: postgresql://podium:podium@localhost:5432/podium_test
       AUTH_SECRET: ci-only-not-a-real-secret
 
     steps:
+      - name: Set up the runner's PostgreSQL 16 database
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -c "CREATE ROLE podium LOGIN PASSWORD 'podium'"
+          sudo -u postgres createdb --owner=podium podium_test
+          psql "$DATABASE_URL" -c "SELECT 1"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
