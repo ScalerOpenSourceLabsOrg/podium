@@ -21,7 +21,7 @@ It also returns written feedback to every team, not just the winners.
 Requires Node (see `.nvmrc`) and Docker.
 
 ```bash
-git clone https://github.com/<org>/podium.git
+git clone https://github.com/ScalerOpenSourceLabsOrg/podium.git
 cd podium
 cp .env.example .env
 docker compose up -d db      # Postgres on :5432
