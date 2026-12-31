@@ -7,7 +7,7 @@ export const CreateTeamSchema = z.object({
 });
 
 export const JoinTeamSchema = z.object({
-  inviteCode: z.string().min(1, "Invite code is required"),
+  inviteCode: z.string().trim().toUpperCase().min(1, "Invite code is required"),
 });
 
 export const UpdateLookingForSchema = z.object({
