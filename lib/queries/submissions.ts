@@ -51,13 +51,12 @@ export async function saveSubmissionDraft(eventId: string, teamId: string, data:
     ...rest,
     trackId: trackId || null,
     customAnswers: (customAnswers ?? {}) as Prisma.InputJsonValue,
-    status: "DRAFT" as const,
   };
 
   return prisma.submission.upsert({
     where: { teamId },
     update: payload,
-    create: { eventId, teamId, ...payload },
+    create: { eventId, teamId, ...payload, status: "DRAFT" },
   });
 }
 
