@@ -14,8 +14,8 @@ export async function saveScoreAction(slug: string, formData: FormData) {
   const parsed = ScoreInputSchema.safeParse({
     assignmentId: formData.get("assignmentId"),
     criterionId: formData.get("criterionId"),
-    value: Number(formData.get("value")),
-    comment: formData.get("comment") || "",
+    value: formData.get("value"),
+    comment: formData.get("comment"),
   });
 
   if (!parsed.success) {
